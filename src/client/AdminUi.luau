@@ -244,22 +244,29 @@ local function buildMisc()
 		send("SkipTutorial")
 	end)
 
-	local armedUntil = 0
-	button(grid, "데이터 초기화", COLORS.Danger, function(b)
-		if os.clock() < armedUntil then
-			armedUntil = 0
-			b.Text = "데이터 초기화"
-			send("Reset")
-			return
-		end
-		armedUntil = os.clock() + RESET_CONFIRM_SECONDS
-		b.Text = "한 번 더 누르면 초기화"
-		task.delay(RESET_CONFIRM_SECONDS, function()
-			if os.clock() >= armedUntil then
-				b.Text = "데이터 초기화"
+	-- 위험한 버튼은 정해진 시간 안에 한 번 더 눌러야 실행한다
+	local function confirmButton(text: string, action: string)
+		local armedUntil = 0
+		button(grid, text, COLORS.Danger, function(b)
+			if os.clock() < armedUntil then
+				armedUntil = 0
+				b.Text = text
+				send(action)
+				return
 			end
+			armedUntil = os.clock() + RESET_CONFIRM_SECONDS
+			b.Text = "한 번 더 누르면 실행"
+			task.delay(RESET_CONFIRM_SECONDS, function()
+				if os.clock() >= armedUntil then
+					b.Text = text
+				end
+			end)
 		end)
-	end)
+	end
+
+	confirmButton("데이터 초기화", "Reset")
+	-- 저장 기록까지 지우고 내보낸다. 재접속하면 신규 플레이어처럼 튜토리얼부터 시작한다.
+	confirmButton("완전 삭제 후 재접속", "Wipe")
 end
 
 local function build()

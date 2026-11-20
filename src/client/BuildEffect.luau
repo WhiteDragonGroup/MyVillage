@@ -1,5 +1,6 @@
--- 건물이 지어지는 연출. 반짝이 속에서 파츠가 빛나며 날아와 조립된다.
--- 실제 건물은 제자리에 두고 이 클라이언트에서만 숨긴 뒤, 충돌 없는 복제본을 날린다.
+-- 건물이 지어지는 연출. 장난감 블록처럼 파츠가 높은 곳에서 한꺼번에 쏟아져 내려
+-- 왼쪽에서 오른쪽으로, 아래에서 위로 딸깍딸깍 맞물린다(참고: Lego Skyline 건설 연출).
+-- 실제 건물은 제자리에 두고 이 클라이언트에서만 숨긴 뒤, 충돌 없는 복제본을 떨어뜨린다.
 -- 복제본은 출발할 때 하나씩 만들어 첫 프레임 부하를 나눈다.
 
 local RunService = game:GetService("RunService")
@@ -10,44 +11,99 @@ local BuildingModels = require(ReplicatedStorage:WaitForChild("Shared"):WaitForC
 
 local IS_MOBILE = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
 
-local BUILD_SPREAD = 1.1 -- 첫 파츠부터 마지막 파츠가 출발할 때까지(초)
-local PART_FLIGHT = 0.45 -- 파츠 하나가 날아오는 시간(초)
+local BUILD_SPREAD = 1.3 -- 첫 파츠부터 마지막 파츠가 출발할 때까지(초)
+local PART_FLIGHT = 0.75 -- 파츠 하나가 내려와 자리 잡는 시간(초). 길수록 공중에 겹쳐 떠 있는 파츠가 많다
 local RANDOM_DELAY = 0.1
-local DROP_HEIGHT = Vector2.new(5, 10)
-local SCATTER_RADIUS = 5
-local MAX_SPIN = math.rad(120)
-local ARC_HEIGHT = 0.65
+local DROP_HEIGHT = Vector2.new(10, 18) -- 건물보다 높은 곳에서 출발한다
+local SCATTER_RADIUS = 0.4 -- 거의 바로 위에서 수직으로 내려온다
+local MAX_TILT = math.rad(6) -- 블록이 거의 수평을 유지한다
+local LAND_AT = 0.85 -- 이 지점에 자리에 닿고, 남은 시간 동안 살짝 튀었다 앉는다
+local HOP_HEIGHT = 0.12
+local FADE_IN_END = 0.1
+-- 쌓는 순서: 카메라 기준 왼쪽에서 오른쪽으로 훑으면서, 같은 자리에서는 아래에서 위로 쌓는다.
+-- 비중이 클수록 왼쪽 구역이 지붕까지 먼저 완성된 뒤 오른쪽으로 넘어간다.
+local SWEEP_WEIGHT = 0.65
+local ORDER_JITTER = 0.06
+local BASE_ZONE = 1.2 -- 가장 낮은 파츠에서 이 높이 안에 바닥이 있는 파츠만 바닥 후보로 본다(스터드). 지붕이 바닥으로 잡히지 않게 한다
+local BASE_HEIGHT = 0.5 -- 바닥 후보 중 가장 넓은 파츠와 바닥 높이 차이가 이 안이면 바닥 파츠로 본다(스터드)
+local BASE_FOOTPRINT = 0.3 -- 가장 넓은 파츠 대비 이 비율 이상 넓어야 바닥 파츠로 본다
+local BASE_LEAD = 0.3 -- 바닥이 먼저 깔리는 게 보이도록 나머지 파츠를 이만큼 늦게 출발시킨다(초)
 local RECENT_SECONDS = 2 -- 이보다 오래된 건물은 입장 시 복원으로 보고 재생하지 않는다
+local ARRIVAL_TIMEOUT = 1 -- 파츠가 다 오지 않아도 이 시간이 지나면 시작한다
 
 -- 모바일 값은 시작값이다. 실제 기기에서 측정해 조정한다.
-local MAX_FLYING_PARTS = if IS_MOBILE then 100 else 250 -- 초과분은 날지 않고 차례가 되면 나타난다
+local MAX_FLYING_PARTS = if IS_MOBILE then 100 else 250 -- 초과분은 떨어지지 않고 차례가 되면 나타난다
 local UPDATE_INTERVAL = if IS_MOBILE then 1 / 30 else 0
-local SPARKLE_RATE = if IS_MOBILE then 12 else 40
 
-local GLOW_COLOR = Color3.fromRGB(255, 225, 130)
-local GLOW_FADE_START = 0.5 -- 이 지점부터 원래 색으로 돌아간다
-local MATERIAL_SWITCH = 0.78 -- 이 지점에서 네온을 원래 재질로 바꾼다
-local FADE_IN_SPEED = 5
-local HEIGHT_BAND = 0.5 -- 같은 층으로 묶는 높이(스터드)
-local SAME_FLOOR_JITTER = 0.2
-local SPARKLE_TEXTURE = "rbxasset://textures/particles/sparkles_main.dds"
-local ARRIVAL_TIMEOUT = 1 -- 파츠가 다 오지 않아도 이 시간이 지나면 시작한다
+-- 블록이 맞물리는 소리. 임시 효과음(Roblox 공식 플라스틱 버튼음)이며 팀 사운드가 오면 교체한다.
+local CLICK_SOUND = "rbxassetid://16480556621"
+local CLICK_VOLUME = 0.45
+local CLICK_PITCH = Vector2.new(1.05, 1.45)
+local CLICK_GAP = 0.04 -- 너무 촘촘하면 소리가 뭉개져 이 간격으로 솎는다
+local CLICK_VOICES = 6
+local FINAL_PITCH = 0.85 -- 마지막 파츠는 조금 낮고 크게 울려 완성을 알린다
+local FINAL_VOLUME = 0.7
+local SOUND_ROLLOFF = Vector2.new(10, 120)
 
 local BuildEffect = {}
 
 local effectFolder
 local active = {} -- [Model] = true
 
-local function easeOutCubic(t: number): number
-	local left = 1 - t
-	return 1 - left * left * left
-end
-
 local function randomBetween(low: number, high: number): number
 	return low + math.random() * (high - low)
 end
 
--- 아래층부터 쌓되 같은 층 안의 순서는 섞는다
+-- 파츠가 방향 axis로 차지하는 범위의 절반(회전을 반영한 경계 상자 기준)
+local function halfExtent(cframe: CFrame, size: Vector3, axis: Vector3): number
+	return (math.abs(cframe.RightVector:Dot(axis)) * size.X
+		+ math.abs(cframe.UpVector:Dot(axis)) * size.Y
+		+ math.abs(cframe.LookVector:Dot(axis)) * size.Z) / 2
+end
+
+-- 0~1로 맞춘 가로 위치와 높이(파츠 중심 기준)를 섞어 순서를 정한다. 같은 값끼리는 조금 섞는다.
+-- 넓은 지붕판도 중심 기준이라 위층 순서를 지킨다. 맨 아래 넓은 바닥은 따로 골라 가장 먼저 깐다.
+local function assignOrder(entries)
+	local right = workspace.CurrentCamera.CFrame.RightVector
+	right = Vector3.new(right.X, 0, right.Z)
+	right = if right.Magnitude > 1e-3 then right.Unit else Vector3.xAxis
+
+	local minSide, maxSide, minHeight, maxHeight = math.huge, -math.huge, math.huge, -math.huge
+	for _, entry in entries do
+		local cframe, size = entry.target, entry.part.Size
+		entry.side = cframe.Position:Dot(right)
+		entry.bottom = cframe.Position.Y - halfExtent(cframe, size, Vector3.yAxis)
+		entry.footprint = halfExtent(cframe, size, Vector3.xAxis) * halfExtent(cframe, size, Vector3.zAxis)
+		minSide, maxSide = math.min(minSide, entry.side), math.max(maxSide, entry.side)
+		minHeight, maxHeight = math.min(minHeight, cframe.Position.Y), math.max(maxHeight, cframe.Position.Y)
+	end
+
+	-- 작물 밑동처럼 바닥 아래로 살짝 묻힌 파츠가 있어, 아래쪽 파츠 중 가장 넓은 파츠를 바닥으로 본다
+	local lowest = math.huge
+	for _, entry in entries do
+		lowest = math.min(lowest, entry.bottom)
+	end
+	local widest, baseBottom = 0, lowest
+	for _, entry in entries do
+		if entry.bottom - lowest <= BASE_ZONE and entry.footprint > widest then
+			widest, baseBottom = entry.footprint, entry.bottom
+		end
+	end
+
+	local sideRange = math.max(maxSide - minSide, 1e-3)
+	local heightRange = math.max(maxHeight - minHeight, 1e-3)
+	for _, entry in entries do
+		local side = (entry.side - minSide) / sideRange
+		local height = (entry.target.Position.Y - minHeight) / heightRange
+		local isBase = math.abs(entry.bottom - baseBottom) <= BASE_HEIGHT and entry.footprint >= widest * BASE_FOOTPRINT
+		entry.sortKey = SWEEP_WEIGHT * side + (1 - SWEEP_WEIGHT) * height + math.random() * ORDER_JITTER
+		entry.isBase = isBase
+		if isBase then
+			entry.sortKey -= 1 -- 맨 아래 넓은 바닥(밭, 기단 등)은 가장 먼저 깐다
+		end
+	end
+end
+
 local function collectParts(visual: Instance)
 	local entries = {}
 
@@ -55,8 +111,6 @@ local function collectParts(visual: Instance)
 		if BuildingModels.isVisiblePart(part) then
 			local angle = math.random() * math.pi * 2
 			local radius = math.sqrt(math.random()) * SCATTER_RADIUS
-			local position = part.Position
-
 			table.insert(entries, {
 				part = part,
 				target = part.CFrame,
@@ -65,15 +119,14 @@ local function collectParts(visual: Instance)
 					randomBetween(DROP_HEIGHT.X, DROP_HEIGHT.Y),
 					math.sin(angle) * radius
 				),
-				spinX = randomBetween(-MAX_SPIN, MAX_SPIN),
-				spinY = randomBetween(-MAX_SPIN, MAX_SPIN),
-				spinZ = randomBetween(-MAX_SPIN, MAX_SPIN),
-				sortKey = math.floor(position.Y / HEIGHT_BAND + 0.5) * HEIGHT_BAND
-					+ math.random() * SAME_FLOOR_JITTER,
+				tiltX = randomBetween(-MAX_TILT, MAX_TILT),
+				tiltY = randomBetween(-MAX_TILT, MAX_TILT),
+				tiltZ = randomBetween(-MAX_TILT, MAX_TILT),
 			})
 		end
 	end
 
+	assignOrder(entries)
 	table.sort(entries, function(a, b)
 		return a.sortKey < b.sortKey
 	end)
@@ -83,7 +136,10 @@ local function collectParts(visual: Instance)
 
 	for index, entry in entries do
 		entry.delay = (index - 1) / math.max(count - 1, 1) * BUILD_SPREAD + math.random() * RANDOM_DELAY
-		-- 날아오는 파츠를 건물 전체에 고르게 나눈다
+		if not entry.isBase then
+			entry.delay += BASE_LEAD
+		end
+		-- 떨어지는 파츠를 건물 전체에 고르게 나눈다
 		entry.flies = math.floor(index * flyingCount / count) > math.floor((index - 1) * flyingCount / count)
 	end
 
@@ -94,14 +150,19 @@ local function collectParts(visual: Instance)
 	return entries
 end
 
+-- 빠르게 내려오다 자리 근처에서 감속해 맞물리고, 닿은 뒤 살짝 튀었다 앉는다
 local function flightCFrame(entry, t: number): CFrame
-	local left = 1 - easeOutCubic(t)
-	local arc = math.sin(t * math.pi) * ARC_HEIGHT * (1 - t)
-	local position = entry.target.Position + entry.offset * left + Vector3.new(0, arc, 0)
+	local target = entry.target
+	if t < LAND_AT then
+		local u = t / LAND_AT
+		local left = (1 - u) * (1 - u) * (1 - u)
+		return CFrame.new(target.Position + entry.offset * left)
+			* target.Rotation
+			* CFrame.Angles(entry.tiltX * left, entry.tiltY * left, entry.tiltZ * left)
+	end
 
-	return CFrame.new(position)
-		* entry.target.Rotation
-		* CFrame.Angles(entry.spinX * left, entry.spinY * left, entry.spinZ * left)
+	local u = (t - LAND_AT) / (1 - LAND_AT)
+	return target + Vector3.new(0, math.sin(u * math.pi) * HOP_HEIGHT * (1 - u), 0)
 end
 
 -- 모양과 표면만 남긴 충돌 없는 복제본. 복제할 수 없는 파츠는 nil을 돌려 그대로 나타나게 한다.
@@ -121,8 +182,6 @@ local function launchClone(entry): BasePart?
 		end
 	end
 
-	entry.color = part.Color
-	entry.material = part.Material
 	entry.transparency = part.Transparency
 
 	clone.Anchored = true
@@ -130,8 +189,6 @@ local function launchClone(entry): BasePart?
 	clone.CanTouch = false
 	clone.CanQuery = false
 	clone.CastShadow = false
-	clone.Material = Enum.Material.Neon
-	clone.Color = GLOW_COLOR
 	clone.Transparency = 1
 	clone.CFrame = flightCFrame(entry, 0)
 	clone.Parent = effectFolder
@@ -147,18 +204,9 @@ local function reveal(entry)
 	end
 end
 
-local function updateAppearance(entry, t: number)
-	local clone = entry.clone
-	clone.Transparency = entry.transparency + (1 - entry.transparency) * math.max(0, 1 - t * FADE_IN_SPEED)
-	clone.Color = GLOW_COLOR:Lerp(entry.color, math.clamp((t - GLOW_FADE_START) / (1 - GLOW_FADE_START), 0, 1))
-	if t >= MATERIAL_SWITCH and clone.Material ~= entry.material then
-		clone.Material = entry.material
-	end
-end
-
-local function makeSparkles(ground: CFrame): (Part, ParticleEmitter)
+local function makeSpeaker(ground: CFrame)
 	local anchor = Instance.new("Part")
-	anchor.Name = "BuildSparkles"
+	anchor.Name = "BuildSound"
 	anchor.Anchored = true
 	anchor.CanCollide = false
 	anchor.CanTouch = false
@@ -166,24 +214,38 @@ local function makeSparkles(ground: CFrame): (Part, ParticleEmitter)
 	anchor.CastShadow = false
 	anchor.Transparency = 1
 	anchor.Size = Vector3.new(0.1, 0.1, 0.1)
-	anchor.CFrame = ground + Vector3.new(0, 1, 0)
+	anchor.CFrame = ground + Vector3.new(0, 2, 0)
 	anchor.Parent = effectFolder
 
-	local emitter = Instance.new("ParticleEmitter")
-	emitter.Texture = SPARKLE_TEXTURE
-	emitter.Color = ColorSequence.new(GLOW_COLOR)
-	emitter.LightEmission = 1
-	emitter.Lifetime = NumberRange.new(0.6, 1.2)
-	emitter.Speed = NumberRange.new(6, 16)
-	emitter.SpreadAngle = Vector2.new(180, 180)
-	emitter.Size = NumberSequence.new({
-		NumberSequenceKeypoint.new(0, 0.7),
-		NumberSequenceKeypoint.new(1, 0),
-	})
-	emitter.Rate = SPARKLE_RATE
-	emitter.Parent = anchor
+	local voices = {}
+	for index = 1, CLICK_VOICES do
+		local sound = Instance.new("Sound")
+		sound.SoundId = CLICK_SOUND
+		sound.RollOffMinDistance = SOUND_ROLLOFF.X
+		sound.RollOffMaxDistance = SOUND_ROLLOFF.Y
+		sound.Parent = anchor
+		voices[index] = sound
+	end
 
-	return anchor, emitter
+	local nextVoice = 1
+	local lastClick = -math.huge
+
+	local function click(final: boolean?)
+		local now = os.clock()
+		if not final and now - lastClick < CLICK_GAP then
+			return
+		end
+		lastClick = now
+
+		local sound = voices[nextVoice]
+		nextVoice = nextVoice % CLICK_VOICES + 1
+		sound.PlaybackSpeed = if final then FINAL_PITCH else randomBetween(CLICK_PITCH.X, CLICK_PITCH.Y)
+		sound.Volume = if final then FINAL_VOLUME else CLICK_VOLUME
+		sound.TimePosition = 0
+		sound:Play()
+	end
+
+	return anchor, click
 end
 
 -- 큰 건물은 파츠가 여러 프레임에 나눠 도착한다. 먼저 온 파츠가 보이지 않게 숨기면서 기다린다.
@@ -231,7 +293,7 @@ function BuildEffect.play(model: Model)
 		return
 	end
 
-	local anchor, emitter = makeSparkles(root.CFrame)
+	local speaker, click = makeSpeaker(root.CFrame)
 	local flying = {}
 	local nextIndex = 1
 	local elapsed = 0
@@ -247,12 +309,12 @@ function BuildEffect.play(model: Model)
 		end
 
 		if interrupted then
-			anchor:Destroy()
+			speaker:Destroy()
 		else
-			-- 이미 나온 입자는 수명이 다할 때까지 둔다
-			emitter.Rate = 0
-			task.delay(emitter.Lifetime.Max, function()
-				anchor:Destroy()
+			click(true)
+			-- 마지막 소리가 끝날 때까지 둔다
+			task.delay(1, function()
+				speaker:Destroy()
 			end)
 		end
 	end
@@ -288,13 +350,20 @@ function BuildEffect.play(model: Model)
 			local entry = flying[index]
 			local t = (elapsed - entry.delay) / PART_FLIGHT
 
+			if not entry.landed and t >= LAND_AT then
+				entry.landed = true
+				click()
+			end
+
 			if t >= 1 then
 				reveal(entry)
 				flying[index] = flying[#flying]
 				flying[#flying] = nil
 			else
-				updateAppearance(entry, t)
-				table.insert(parts, entry.clone)
+				local clone = entry.clone
+				clone.Transparency = entry.transparency
+					+ (1 - entry.transparency) * math.max(0, 1 - t / FADE_IN_END)
+				table.insert(parts, clone)
 				table.insert(cframes, flightCFrame(entry, t))
 			end
 		end

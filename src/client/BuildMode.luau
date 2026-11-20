@@ -1,6 +1,7 @@
--- 건물 툴을 들면 열리는 배치 모드: 미리보기, 격자 이동, 회전, 확정
+-- 건물 배치·이동의 3D 미리보기: 격자 이동, 회전, 놓을 수 있는지 판정, 확정
+-- 시작·회전·확정·취소 버튼과 안내 문구는 새 UI(VillageUiBridge)가 맡는다.
 
-local ContextActionService = game:GetService("ContextActionService")
+local GuiService = game:GetService("GuiService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -11,12 +12,13 @@ local BuildingModels = require(Shared:WaitForChild("BuildingModels"))
 local Net = require(Shared:WaitForChild("Net"))
 local Placement = require(Shared:WaitForChild("Placement"))
 local Ui = require(script.Parent.Ui)
-local Hud = require(script.Parent.Hud)
 
 local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
 local camera = workspace.CurrentCamera
 local placeEvent = Net.event("Place")
 local moveEvent = Net.event("Move")
+local editingEvent = Net.event("SetEditing")
 
 local RED = Color3.fromRGB(235, 70, 60)
 local GREEN = Color3.fromRGB(80, 220, 110)
@@ -25,10 +27,9 @@ local INVALID_FILL = 0.05
 
 local BuildMode = {}
 
-local session -- { tool, id, level, rot, x, z, ok, ghost, highlight, zone, others, connections }
+local session -- { uid?, id, level, rot, x, z, ok, reason, ghost, highlight, zone, others, connections }
 local pointer = Vector2.new()
-local hint, moveButtons
-local pointerOnButton = false -- 버튼을 누르러 갈 때 미리보기가 따라가지 않게 멈춘다
+local statusHandler, activeCheck, clickHandler
 
 local function myPlot(): Model?
 	for _, plot in workspace:WaitForChild("Plots"):GetChildren() do
@@ -55,6 +56,17 @@ local function collectOthers(plot: Model, exceptUid: string?)
 		end
 	end
 	return others
+end
+
+-- 버튼 위에 마우스가 있으면 버튼을 누르러 가는 중이라 미리보기를 멈춘다
+local function pointerOnButton(): boolean
+	local position = pointer - GuiService:GetGuiInset() -- GUI 좌표는 상단 바 아래부터 센다
+	for _, object in playerGui:GetGuiObjectsAtPosition(position.X, position.Y) do
+		if object:IsA("GuiButton") and object.Visible then
+			return true
+		end
+	end
+	return false
 end
 
 -- 카메라 광선과 부지 바닥 평면의 교차점 (BuildZone 로컬 좌표)
@@ -102,8 +114,12 @@ local function update()
 	if not session then
 		return
 	end
+	if activeCheck and not activeCheck() then
+		BuildMode.stop()
+		return
+	end
 
-	local position = if pointerOnButton then nil else pointerOnZone(session.zone)
+	local position = if pointerOnButton() then nil else pointerOnZone(session.zone)
 	if position then
 		session.x, session.z = Placement.snap(session.id, position.X, position.Z, session.rot)
 	end
@@ -113,7 +129,6 @@ local function update()
 
 	local size = session.zone.Size
 	local ok, reason = Placement.check(session.id, session.x, session.z, session.rot, size.X, size.Z, session.others)
-	session.ok = ok
 
 	session.ghost:PivotTo(Placement.toWorld(session.zone, session.x, session.z, session.rot))
 	session.highlight.FillColor = if ok then GREEN else RED
@@ -121,56 +136,15 @@ local function update()
 	-- 불가능한 곳에서는 건물 전체를 빨갛게 덮는다
 	session.highlight.FillTransparency = if ok then VALID_FILL else INVALID_FILL
 
-	hint.Text = if ok then "Can place here" else reason
-	hint.TextColor3 = if ok then GREEN else RED
-end
-
-local function rotate(direction: number)
-	if session then
-		session.rot = (session.rot + direction) % 4
-	end
-end
-
-local function setButtonsVisible(visible: boolean)
-	for _, button in moveButtons:GetChildren() do
-		button.Visible = visible
-	end
-	if not visible then
-		pointerOnButton = false
-	end
-end
-
-local function confirm()
-	if not session then
-		return
-	end
-	if session.ok then
-		if session.uid then
-			moveEvent:FireServer(session.uid, session.x, session.z, session.rot)
-		else
-			placeEvent:FireServer(session.id, session.level, session.x, session.z, session.rot)
+	if ok ~= session.ok or reason ~= session.reason then
+		session.ok, session.reason = ok, reason
+		if statusHandler then
+			statusHandler(ok, reason)
 		end
-	else
-		Hud.toast(hint.Text, RED)
 	end
 end
 
-local stop
-
-local function cancel()
-	if session and session.uid then
-		stop()
-		return
-	end
-
-	local character = player.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	if humanoid then
-		humanoid:UnequipTools()
-	end
-end
-
-function stop()
+function BuildMode.stop()
 	if not session then
 		return
 	end
@@ -179,15 +153,12 @@ function stop()
 	end
 	session.ghost:Destroy()
 	session = nil
-	hint.Visible = false
-	setButtonsVisible(false)
-	ContextActionService:UnbindAction("BuildRotate")
-	ContextActionService:UnbindAction("BuildCancel")
+	editingEvent:FireServer(false)
 end
 
--- spec: { tool?, uid?, id, level, rot, x?, z? }
-local function begin(spec)
-	stop()
+-- spec: { uid?, id, level, rot, x?, z? }  uid가 있으면 배치된 건물 이동
+function BuildMode.begin(spec)
+	BuildMode.stop()
 
 	local plot = myPlot()
 	if not plot then
@@ -210,99 +181,36 @@ local function begin(spec)
 			end)
 		end))
 	end
-	if spec.tool then
-		table.insert(session.connections, spec.tool.Activated:Connect(confirm))
-	else
-		table.insert(session.connections, UserInputService.InputBegan:Connect(function(input, processed)
-			if not processed and input.UserInputType == Enum.UserInputType.MouseButton1 then
-				confirm()
+	-- 마우스는 땅을 누르면 바로 놓는다. 터치는 누른 곳으로 옮기고 Place 버튼으로 놓는다.
+	table.insert(session.connections, UserInputService.InputBegan:Connect(function(input, processed)
+		if not processed and input.UserInputType == Enum.UserInputType.MouseButton1 then
+			if clickHandler then
+				clickHandler()
+			else
+				BuildMode.confirm()
 			end
-		end))
-	end
+		end
+	end))
 	table.insert(session.connections, RunService.RenderStepped:Connect(update))
 
-	ContextActionService:BindAction("BuildRotate", function(_, state)
-		if state == Enum.UserInputState.Begin then
-			rotate(1)
-		end
-		return Enum.ContextActionResult.Sink
-	end, false, Enum.KeyCode.R, Enum.KeyCode.ButtonR1)
-	ContextActionService:BindAction("BuildCancel", function(_, state)
-		if state == Enum.UserInputState.Begin then
-			cancel()
-		end
-		return Enum.ContextActionResult.Sink
-	end, false, Enum.KeyCode.Escape, Enum.KeyCode.ButtonB)
-
-	hint.Visible = true
-	setButtonsVisible(true)
+	editingEvent:FireServer(true) -- 배치 중에는 지나가며 수확하지 않는다
+	update()
 end
 
-local function watchCharacter(character: Model)
-	character.ChildAdded:Connect(function(child)
-		if child:IsA("Tool") and child:GetAttribute("BuildingKey") then
-			begin({
-				tool = child,
-				id = child:GetAttribute("BuildingId"),
-				level = child:GetAttribute("BuildingLevel"),
-				rot = 0,
-			})
-		end
-	end)
-	character.ChildRemoved:Connect(function(child)
-		if session and session.tool == child then
-			stop()
-		end
-	end)
-end
-
-local function buildGui()
-	local gui = Ui.make("ScreenGui", {
-		Name = "BuildModeHud",
-		ResetOnSpawn = false,
-		Parent = player:WaitForChild("PlayerGui"),
-	})
-
-	hint = Ui.label({
-		AnchorPoint = Vector2.new(0.5, 1),
-		Position = UDim2.fromScale(0.5, 0.8), -- 배치 버튼 줄 위
-		Size = UDim2.fromOffset(420, 32),
-		TextSize = 20,
-		TextStrokeTransparency = 0.3,
-		TextXAlignment = Enum.TextXAlignment.Center,
-		Visible = false,
-		Parent = gui,
-	})
-
-	moveButtons = Hud.placementButtons()
-
-	local actions = {
-		Place = confirm,
-		Cancle = cancel,
-		-- Y축 양의 회전은 위에서 볼 때 반시계 방향이다
-		RotationCW = function()
-			rotate(-1)
-		end,
-		RotationCCW = function()
-			rotate(1)
-		end,
-	}
-	for name, action in actions do
-		local button = moveButtons:WaitForChild(name)
-		button.Activated:Connect(action)
-		button.MouseEnter:Connect(function()
-			pointerOnButton = true
-		end)
-		button.MouseLeave:Connect(function()
-			pointerOnButton = false
-		end)
+function BuildMode.rotate()
+	if session then
+		session.rot = (session.rot + 1) % 4
 	end
 end
 
--- 진행 중인 배치·이동을 끝낸다
-function BuildMode.cancel()
-	if session then
-		cancel()
+function BuildMode.confirm()
+	if not session or not session.ok then
+		return
+	end
+	if session.uid then
+		moveEvent:FireServer(session.uid, session.x, session.z, session.rot)
+	else
+		placeEvent:FireServer(session.id, session.level, session.x, session.z, session.rot)
 	end
 end
 
@@ -310,21 +218,22 @@ function BuildMode.isActive(): boolean
 	return session ~= nil
 end
 
--- 배치된 건물의 이동·회전. 확정할 때까지 원래 자리에서 계속 생산한다.
-function BuildMode.startMove(model: Model)
-	begin({
-		uid = model.Name,
-		id = model:GetAttribute("BuildingId"),
-		level = model:GetAttribute("Level"),
-		rot = model:GetAttribute("Rot"),
-		x = model:GetAttribute("X"),
-		z = model:GetAttribute("Z"),
-	})
+-- 놓을 수 있는지가 바뀔 때마다 (ok, 사유)를 알린다
+function BuildMode.onStatus(handler)
+	statusHandler = handler
+end
+
+-- 땅을 눌렀을 때 할 일(없으면 바로 confirm). Place 버튼과 같은 길을 타게 한다.
+function BuildMode.onClick(handler)
+	clickHandler = handler
+end
+
+-- 매 프레임 확인해서 false면 미리보기를 닫는다
+function BuildMode.whileActive(check)
+	activeCheck = check
 end
 
 function BuildMode.start()
-	buildGui()
-
 	pointer = UserInputService:GetMouseLocation()
 	UserInputService.InputChanged:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseMovement then
@@ -336,19 +245,6 @@ function BuildMode.start()
 			pointer = Vector2.new(input.Position.X, input.Position.Y)
 		end
 	end)
-
-	Net.event("PlaceResult").OnClientEvent:Connect(function(ok, reason)
-		if not ok and reason then
-			Hud.toast(reason, RED)
-		elseif ok and session and session.uid then
-			stop()
-		end
-	end)
-
-	player.CharacterAdded:Connect(watchCharacter)
-	if player.Character then
-		watchCharacter(player.Character)
-	end
 end
 
 return BuildMode

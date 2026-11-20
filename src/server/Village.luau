@@ -1,4 +1,4 @@
--- 플레이어 마을: 플롯 배정, 건물 배치, 주민 배정, 생산, 수확, 판매, 건물 툴.
+-- 플레이어 마을: 플롯 배정, 건물 배치, 주민 배정, 생산, 수확, 판매.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -10,12 +10,15 @@ local BuildingModels = require(Shared.BuildingModels)
 local Items = require(Shared.Items)
 local Net = require(Shared.Net)
 local Placement = require(Shared.Placement)
+local Products = require(Shared.Products)
+local Tutorial = require(Shared.Tutorial)
 local Production = require(Shared.Production)
 local Workforce = require(Shared.Workforce)
 local PlayerStore = require(script.Parent.PlayerStore)
 local Shop = require(script.Parent.Shop)
 
 local HttpService = game:GetService("HttpService")
+local MarketplaceService = game:GetService("MarketplaceService")
 
 local CLOCK_TOWER_SPOT = Vector2.new(25, 0) -- 입구 반대쪽
 local ENTRY_SPOT = Vector3.new(-34, 5, 0)
@@ -26,6 +29,7 @@ local HARVEST_MARGIN = 2.5
 local MAX_HINT_ID_LENGTH = 32
 local HARVEST_INTERVAL = 0.2
 local SAVE_INTERVAL = 60
+local MAX_RECEIPTS = 50 -- 중복 지급 확인용으로 최근 영수증만 남긴다
 local RESIDENT_NAMES = {
 	"Barley", "Bean", "Maple", "Sky", "Cloud", "Acorn", "Pine", "Star", "Oak", "Moon",
 	"Rain", "Lantern", "Tofu", "Walnut", "Potato", "Berry", "Hazel", "Sunset", "Breeze", "Sprout",
@@ -39,6 +43,7 @@ local sellEvent = Net.event("Sell")
 local travelEvent = Net.event("Travel")
 local buyEvent = Net.event("Buy")
 local buyResultEvent = Net.event("BuyResult")
+local buyRobuxEvent = Net.event("BuyRobux")
 local craftEvent = Net.event("Craft")
 local moveEvent = Net.event("Move")
 local storeEvent = Net.event("Store")
@@ -115,59 +120,6 @@ local function pushSnapshot(village)
 		tutorial = village.profile.tutorial,
 		hints = village.profile.hints or {},
 	})
-end
-
-local function toolLabel(group): string
-	local def = Buildings.ById[group.id]
-	local label = def.name
-	if def.kind == "Work" and group.level > 1 then
-		label ..= " Lv" .. group.level
-	end
-	if group.count > 1 then
-		label ..= " x" .. group.count
-	end
-	return label
-end
-
--- 같은 종류·레벨은 툴 하나로 묶는다
-local function syncTools(village)
-	local player = village.player
-	local backpack = player:FindFirstChildOfClass("Backpack")
-	if not backpack then
-		return
-	end
-
-	local _, groups = storedGroups(village.profile)
-	local seen = {}
-
-	local containers = { backpack, player.Character }
-	for _, container in containers do
-		for _, tool in container:GetChildren() do
-			local key = tool:IsA("Tool") and tool:GetAttribute("BuildingKey")
-			if key then
-				local group = groups[key]
-				if group and not seen[key] then
-					seen[key] = true
-					tool.Name = toolLabel(group)
-				else
-					tool:Destroy()
-				end
-			end
-		end
-	end
-
-	for key, group in groups do
-		if not seen[key] then
-			local tool = Instance.new("Tool")
-			tool.Name = toolLabel(group)
-			tool.RequiresHandle = false
-			tool.CanBeDropped = false
-			tool:SetAttribute("BuildingKey", key)
-			tool:SetAttribute("BuildingId", group.id)
-			tool:SetAttribute("BuildingLevel", group.level)
-			tool.Parent = backpack
-		end
-	end
 end
 
 ----------------------------------------------------------------
@@ -298,7 +250,6 @@ local function updateTutorial(village)
 			profile.coins = FIRST_SALE_COINS
 		elseif step == 6 then
 			table.insert(profile.stored, newRecord(profile, "Cottage2"))
-			syncTools(village)
 		end
 
 		profile.tutorial = if step < 7 then step + 1 else nil
@@ -342,6 +293,8 @@ local function setupNewProfile(profile)
 	profile.tutorial = 1
 end
 
+local placeCharacter -- 아래에서 정의
+
 function Village.onPlayerAdded(player: Player)
 	local plot = findFreePlot()
 	if not plot then
@@ -373,6 +326,7 @@ function Village.onPlayerAdded(player: Player)
 		folder = folder,
 		models = {},
 		workers = {},
+		robuxCycle = {}, -- [상품 ID] = 결제창을 연 상점 주기
 	}
 	villages[player] = village
 
@@ -391,20 +345,20 @@ function Village.onPlayerAdded(player: Player)
 	end
 
 	player.CharacterAdded:Connect(function(character)
-		syncToolsAfterSpawn(village, character)
+		placeCharacter(village, character)
 	end)
 	if player.Character then
-		syncToolsAfterSpawn(village, player.Character)
+		placeCharacter(village, player.Character)
 	end
 
 	pushSnapshot(village)
 end
 
-function syncToolsAfterSpawn(village, character: Model)
+-- 리스폰하면 마을 입구로 옮기고 최신 상태를 보낸다
+function placeCharacter(village, character: Model)
 	character:WaitForChild("HumanoidRootPart", 10)
 	task.wait()
 	moveToVillage(village, character)
-	syncTools(village)
 	pushSnapshot(village)
 end
 
@@ -473,6 +427,10 @@ local function handlePlace(player: Player, id, level, x, z, rot)
 		placeResultEvent:FireClient(player, false, "You don't own this building")
 		return
 	end
+	if not Tutorial.canPlace(village.profile.tutorial, id) then
+		placeResultEvent:FireClient(player, false, Tutorial.BLOCKED_TEXT)
+		return
+	end
 
 	local snappedX, snappedZ = Placement.snap(id, x, z, rot)
 	local size = village.zone.Size
@@ -489,7 +447,6 @@ local function handlePlace(player: Player, id, level, x, z, rot)
 
 	spawnModel(village, rec, true)
 	reassignWorkers(village)
-	syncTools(village)
 	pushSnapshot(village)
 	placeResultEvent:FireClient(player, true)
 	updateTutorial(village)
@@ -531,11 +488,6 @@ end
 ----------------------------------------------------------------
 -- 수확
 ----------------------------------------------------------------
-local function isHoldingBuildingTool(character: Model): boolean
-	local tool = character:FindFirstChildOfClass("Tool")
-	return tool ~= nil and tool:GetAttribute("BuildingKey") ~= nil
-end
-
 local function harvest(village, rec)
 	local gained = {}
 	for itemId, amount in rec.store do
@@ -558,7 +510,7 @@ end
 local function checkHarvest(village)
 	local character = village.player.Character
 	local rootPart = character and character:FindFirstChild("HumanoidRootPart")
-	if not rootPart or village.editing or isHoldingBuildingTool(character) then
+	if not rootPart or village.editing then
 		return
 	end
 
@@ -596,7 +548,6 @@ local function handleStore(player: Player, uid)
 	table.insert(village.profile.stored, rec)
 
 	reassignWorkers(village)
-	syncTools(village)
 	pushSnapshot(village)
 end
 
@@ -675,7 +626,6 @@ local function handleCraft(player: Player, id)
 	end
 
 	table.insert(profile.stored, newRecord(profile, id))
-	syncTools(village)
 	pushSnapshot(village)
 	buyResultEvent:FireClient(player, true, "Crafted " .. def.name)
 end
@@ -733,13 +683,76 @@ local function handleBuy(player: Player, id, cycle)
 	local ok, reason = Shop.buy(village.profile, id, cycle)
 	if ok then
 		table.insert(village.profile.stored, newRecord(village.profile, id))
-		syncTools(village)
 		buyResultEvent:FireClient(player, true, "Purchased " .. Buildings.ById[id].name)
 	else
 		buyResultEvent:FireClient(player, false, reason)
 	end
 	pushSnapshot(village)
 	updateTutorial(village)
+end
+
+-- Robux 구매. 매물·재고·해금은 결제창을 열기 전에 확인하고, 지급은 영수증 처리에서 한다.
+local function handleBuyRobux(player: Player, id, cycle)
+	local village = villages[player]
+	if not village or typeof(id) ~= "string" or typeof(cycle) ~= "number" then
+		return
+	end
+
+	local productId = Products.forBuilding(id)
+	if not productId then
+		buyResultEvent:FireClient(player, false, "Not available for Robux yet")
+		return
+	end
+
+	local ok, reason = Shop.check(village.profile, id, cycle)
+	if not ok then
+		buyResultEvent:FireClient(player, false, reason)
+		pushSnapshot(village)
+		return
+	end
+
+	village.robuxCycle[productId] = cycle
+	MarketplaceService:PromptProductPurchase(player, productId)
+end
+
+local function hasReceipt(profile, purchaseId: string): boolean
+	return profile.receipts ~= nil and table.find(profile.receipts, purchaseId) ~= nil
+end
+
+-- 결제가 끝난 상품 지급. 같은 영수증은 한 번만 지급하고, 저장에 성공해야 처리 완료로 알린다.
+local function processReceipt(receipt)
+	local player = Players:GetPlayerByUserId(receipt.PlayerId)
+	local village = player and villages[player]
+	local buildingId = Products.BuildingByProduct[receipt.ProductId]
+	if not village or not village.canSave or not buildingId then
+		return Enum.ProductPurchaseDecision.NotProcessedYet
+	end
+
+	local profile = village.profile
+	if not hasReceipt(profile, receipt.PurchaseId) then
+		-- 결제창을 연 주기 안에 끝난 구매만 그 주기의 재고에서 뺀다
+		if village.robuxCycle[receipt.ProductId] == Shop.currentCycle() then
+			Shop.record(profile, buildingId)
+		end
+		village.robuxCycle[receipt.ProductId] = nil
+
+		profile.receipts = profile.receipts or {}
+		table.insert(profile.receipts, receipt.PurchaseId)
+		while #profile.receipts > MAX_RECEIPTS do
+			table.remove(profile.receipts, 1)
+		end
+
+		table.insert(profile.stored, newRecord(profile, buildingId))
+		buyResultEvent:FireClient(player, true, "Purchased " .. Buildings.ById[buildingId].name)
+		pushSnapshot(village)
+		updateTutorial(village)
+	end
+
+	-- 저장에 실패하면 Roblox가 다시 보낸다. 이미 기록한 영수증이라 재지급하지 않는다.
+	if not PlayerStore.save(player, profile) then
+		return Enum.ProductPurchaseDecision.NotProcessedYet
+	end
+	return Enum.ProductPurchaseDecision.PurchaseGranted
 end
 
 local function addPrompt(npcName: string, promptName: string, action: string, object: string)
@@ -824,7 +837,6 @@ local function resetVillage(village)
 		spawnModel(village, rec)
 	end
 	reassignWorkers(village)
-	syncTools(village)
 	if village.player.Character then
 		moveToVillage(village, village.player.Character)
 	end
@@ -855,7 +867,6 @@ local function applyAdmin(village, action, arg1, arg2): (boolean, string?)
 			return false, "랜드마크는 지급할 수 없습니다"
 		end
 		table.insert(profile.stored, newRecord(profile, arg1))
-		syncTools(village)
 		return true, AdminNames.building(arg1) .. " 1개 지급"
 	elseif action == "ClockTower" and isAdminAmount(arg1) and arg1 >= 1 and arg1 <= Buildings.MAX_LEVEL then
 		profile.clockTower = arg1
@@ -888,9 +899,26 @@ local function applyAdmin(village, action, arg1, arg2): (boolean, string?)
 	return false, "잘못된 관리자 명령"
 end
 
+-- 저장 기록을 지우고 내보낸다. 다시 들어오면 신규 플레이어와 똑같이 처음부터 시작한다.
+local function wipeAndKick(village)
+	local player = village.player
+	village.canSave = false -- 퇴장 저장이 지운 기록을 되살리지 않게 막는다
+	if not PlayerStore.remove(player) then
+		village.canSave = true
+		buyResultEvent:FireClient(player, false, "저장 기록 삭제 실패. 잠시 후 다시 시도하세요")
+		return
+	end
+	player:Kick("Your data has been reset. Please rejoin to start from the beginning.")
+end
+
 function Village.admin(player: Player, action, arg1, arg2)
 	local village = villages[player]
 	if not village then
+		return
+	end
+
+	if action == "Wipe" then
+		wipeAndKick(village)
 		return
 	end
 
@@ -912,6 +940,8 @@ function Village.start()
 	sellEvent.OnServerEvent:Connect(handleSell)
 	travelEvent.OnServerEvent:Connect(handleTravel)
 	buyEvent.OnServerEvent:Connect(handleBuy)
+	buyRobuxEvent.OnServerEvent:Connect(handleBuyRobux)
+	MarketplaceService.ProcessReceipt = processReceipt
 	craftEvent.OnServerEvent:Connect(handleCraft)
 	moveEvent.OnServerEvent:Connect(handleMove)
 	storeEvent.OnServerEvent:Connect(handleStore)

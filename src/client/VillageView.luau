@@ -217,8 +217,10 @@ local function runVillager(home: Model, index: number)
 	while alive do
 		local jobs = HttpService:JSONDecode(home:GetAttribute("Jobs") or "[]")
 		local workplace = jobs[index] and folder and folder:FindFirstChild(jobs[index])
-		local anchor = if workplace then workplace.PrimaryPart else homeRoot
-		local radius = if workplace then 3 else 2.5
+		-- 일터 모델이 막 생긴 순간에는 기준 파츠가 아직 없을 수 있어 그동안은 집 근처에 머문다
+		local workRoot = workplace and workplace.PrimaryPart
+		local anchor = workRoot or homeRoot
+		local radius = if workRoot then 3 else 2.5
 		local angle = math.random() * math.pi * 2
 		local target = anchor.Position + groundOffset + Vector3.new(math.cos(angle) * radius, 0, math.sin(angle) * radius)
 
@@ -238,10 +240,17 @@ local function onBuilding(model: Model)
 	end
 
 	local def = Buildings.ById[id]
+	-- 내 마을 상태판은 새 UI(VillageUiBridge)가 그린다. 다른 플레이어 마을은 이 글자 표시를 쓴다.
+	local plot = model.Parent and model.Parent.Parent
+	local mine = plot ~= nil and plot:GetAttribute("OwnerId") == player.UserId
 	if def.kind == "Work" then
-		attachLabel(model, def)
+		if not mine then
+			attachLabel(model, def)
+		end
 	elseif def.kind == "Home" then
-		attachHomeLabel(model, def)
+		if not mine then
+			attachHomeLabel(model, def)
+		end
 		for index = 1, def.residents do
 			task.spawn(runVillager, model, index)
 		end

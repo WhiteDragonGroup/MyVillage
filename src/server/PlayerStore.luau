@@ -59,4 +59,16 @@ function PlayerStore.save(player: Player, profile): boolean
 	return ok
 end
 
+-- 저장 기록을 지운다. 다음 접속 때 신규 플레이어로 시작한다.
+function PlayerStore.remove(player: Player): boolean
+	local ok, err = pcall(function()
+		store:RemoveAsync(keyFor(player))
+	end)
+
+	if not ok then
+		warn("저장 기록 삭제 실패: " .. tostring(err))
+	end
+	return ok
+end
+
 return PlayerStore

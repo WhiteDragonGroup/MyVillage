@@ -88,8 +88,8 @@ function Shop.view(profile)
 	return { cycle = cycle, endsAt = (cycle + 1) * RESTOCK_SECONDS, entries = entries }
 end
 
--- 코인 구매. 성공하면 true, 실패하면 false와 사유. 건물 지급은 호출한 쪽에서 한다.
-function Shop.buy(profile, id, cycle): (boolean, string?)
+-- 현재 매물에서 살 수 있는지 확인한다(결제 수단 무관). 실패하면 nil과 사유.
+function Shop.check(profile, id, cycle): (boolean, string?)
 	local view = Shop.view(profile)
 	if cycle ~= view.cycle then
 		return false, "The shop has restocked"
@@ -114,16 +114,33 @@ function Shop.buy(profile, id, cycle): (boolean, string?)
 	if def.unlock > profile.clockTower then
 		return false, string.format("Requires Clock Tower Lv.%d", def.unlock)
 	end
+
+	return true, nil
+end
+
+-- 구매 수량을 한 개 늘린다. 건물 지급은 호출한 쪽에서 한다.
+function Shop.record(profile, id)
+	syncCycle(profile, Shop.currentCycle())
+	profile.shopBought[id] = (profile.shopBought[id] or 0) + 1
+	if id == FIRST_PURCHASE_ID then
+		profile.firstPurchaseDone = true
+	end
+end
+
+-- 코인 구매. 성공하면 true, 실패하면 false와 사유. 건물 지급은 호출한 쪽에서 한다.
+function Shop.buy(profile, id, cycle): (boolean, string?)
+	local ok, reason = Shop.check(profile, id, cycle)
+	if not ok then
+		return false, reason
+	end
+
+	local def = Buildings.ById[id]
 	if profile.coins < def.coins then
 		return false, "Not enough coins"
 	end
 
 	profile.coins -= def.coins
-	profile.shopBought[id] = (profile.shopBought[id] or 0) + 1
-	if id == FIRST_PURCHASE_ID then
-		profile.firstPurchaseDone = true
-	end
-
+	Shop.record(profile, id)
 	return true, nil
 end
 
