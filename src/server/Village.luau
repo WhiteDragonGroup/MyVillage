@@ -488,7 +488,18 @@ end
 ----------------------------------------------------------------
 -- 수확
 ----------------------------------------------------------------
+-- 클라이언트 수확 연출 세기: 일터 전체 저장 한도 대비 수확 직전 저장량(0~1)
+local function fillRatio(rec): number
+	local stored, capacity = 0, 0
+	for _, itemId in Buildings.ById[rec.id].outputs do
+		stored += rec.store[itemId] or 0
+		capacity += Production.capacityOf(itemId, rec.level)
+	end
+	return if capacity > 0 then math.clamp(stored / capacity, 0, 1) else 0
+end
+
 local function harvest(village, rec)
+	local ratio = fillRatio(rec)
 	local gained = {}
 	for itemId, amount in rec.store do
 		if amount > 0 then
@@ -502,7 +513,7 @@ local function harvest(village, rec)
 		village.profile.tutorialHarvested = true
 		refreshStoreAttributes(village.models[rec.uid], rec)
 		pushSnapshot(village)
-		harvestedEvent:FireClient(village.player, gained)
+		harvestedEvent:FireClient(village.player, gained, rec.uid, ratio)
 		updateTutorial(village)
 	end
 end
